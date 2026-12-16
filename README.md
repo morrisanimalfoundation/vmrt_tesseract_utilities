@@ -356,6 +356,12 @@ for backwards compatibility, so existing scripts and commands keep working. Use 
 - Like step 2, step 4 marks each file `started` while scrubbing it. If the run is killed part way through a file,
   the next run tries it once more as `retrying`, and if that attempt is cut short too, marks it `failed` with a
   `ScrubInterrupted` error and skips it from then on. `--retry-failed` tries it again.
+  - **Only one step 4 run (`pii_scrubber.py` or `scrub_txt_files.sh`) may use a database at a time.** Nothing in
+    the database marks a file as taken, and a run can't tell a file another run is scrubbing from one a killed run
+    left `started`. So a second run started meanwhile scrubs the same file again as `retrying`, using the same
+    memory again (about 1.3 GB for a 1.2 million character text), and a third marks it `failed` with
+    `ScrubInterrupted` while the others are still scrubbing it. The Jenkins job doesn't run two builds at once, so
+    this only happens if you start a run by hand while a build, or another run, is going.
 - Step 4 analyzes long texts in pieces of up to 100,000 characters, each ending at a line break where possible,
   since the NLP model refuses texts over 1,000,000 characters and needs about 1 GB of memory per 100,000 at
   once. A whole study's records OCR'd as one `document` can be over a million characters; a 1.2 million
