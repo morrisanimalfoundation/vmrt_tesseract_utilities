@@ -718,6 +718,9 @@ def process_files(args: argparse.Namespace, process_filepath_data: list, analyze
                 output_log.pii_scrubber_output_file, output_log.pii_scrubber_confidence_file = \
                     scrub_file(args, input_filepath, analyzer)
                 output_log.pii_scrubber_status = STATUS_SUCCESS
+                # The error was cleared before scrubbing, but another run may have saved one since (marking this file
+                # failed while this run was still scrubbing it, #74). Set it again, so a success never keeps an error.
+                output_log.pii_scrubber_error = None
                 # Commit per file, so a crash part way through a chunk only loses the file in progress.
                 session.commit()
             except Exception as e:
@@ -841,7 +844,10 @@ def parse_args() -> argparse.Namespace:
         The parsed args.
     """
     script_dir = os.path.dirname(os.path.abspath(__file__))
-    parser = argparse.ArgumentParser(description='Scrub PII from text files.')
+    parser = argparse.ArgumentParser(
+        description='Scrub PII from text files. Only one run may use a database at a time: nothing marks a file as '
+                    'taken, so overlapping runs scrub the same file twice and can mark it failed with '
+                    'ScrubInterrupted while another run is still scrubbing it.')
     parser.add_argument('output_to', help='Path to the output directory.')
     parser.add_argument('--document-type', type=str, default='document',
                         help='The document type we want to produce, document, page or block.')
