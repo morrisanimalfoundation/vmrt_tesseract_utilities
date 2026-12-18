@@ -289,6 +289,41 @@ def test_retry_failed_scrubs_a_retrying_file(tmp_path, engine):
     assert _statuses(engine)['other.pdf'] == ('success', None, True)
 
 
+class FailedByAnotherRun(FakeAnalyzer):
+    """
+    A FakeAnalyzer that, while analyzing the given file's text, saves that file as failed with the interrupted error
+    from another connection, as an overlapping scrubber run does when it finds the file 'retrying' (#74).
+    """
+
+    def __init__(self, engine, input_file, word):
+        super().__init__()
+        self.engine, self.input_file, self.word = engine, input_file, word
+
+    def analyze(self, text, language):
+        if self.word in text:
+            with Session(self.engine) as session:
+                output = (session.query(database.TranscriptionOutput)
+                          .join(database.TranscriptionInput)
+                          .filter(database.TranscriptionInput.input_file == self.input_file)
+                          .one())
+                output.pii_scrubber_status = pii_scrubber.STATUS_FAILED
+                output.pii_scrubber_error = pii_scrubber.INTERRUPTED_TWICE_ERROR
+                session.commit()
+        return super().analyze(text, language)
+
+
+def test_success_clears_an_error_another_run_saved_meanwhile(tmp_path, engine):
+    """
+    Test that a file another run marked failed while this run was scrubbing it ends as success with no error, rather
+    than success with the other run's error still saved (#74).
+    """
+    (tmp_path / 'other.txt').write_text('Overlapping text.\n')
+
+    _run(tmp_path, FailedByAnotherRun(engine, 'other.pdf', 'Overlapping'))
+
+    assert _statuses(engine)['other.pdf'] == ('success', None, True)
+
+
 def test_retrying_a_failed_file_clears_its_old_error(tmp_path, engine):
     """
     Test that a failed file being scrubbed again doesn't keep the error from its last attempt.

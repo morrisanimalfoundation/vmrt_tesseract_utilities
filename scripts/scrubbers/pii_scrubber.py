@@ -822,7 +822,10 @@ def parse_args() -> argparse.Namespace:
         The parsed args.
     """
     script_dir = os.path.dirname(os.path.abspath(__file__))
-    parser = argparse.ArgumentParser(description='Scrub PII from text files.')
+    parser = argparse.ArgumentParser(
+        description='Scrub PII from text files. Only one run may use a database at a time: nothing marks a file as '
+                    'taken, so overlapping runs scrub the same file twice and can mark it failed with '
+                    'ScrubInterrupted while another run is still scrubbing it.')
     parser.add_argument('output_to', help='Path to the output directory.')
     parser.add_argument('--document-type', type=str, default='document',
                         help='The document type we want to produce, document, page or block.')
