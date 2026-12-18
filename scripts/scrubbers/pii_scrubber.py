@@ -17,6 +17,7 @@ from presidio_anonymizer.entities import OperatorConfig
 from sqlalchemy import inspect
 from sqlalchemy.pool import NullPool
 
+from vmrt_tesseract_utilities import processing_status
 from vmrt_tesseract_utilities.cli import (add_max_failure_rate_argument,
                                           normalize_flag_spelling,
                                           run_exit_code)
@@ -36,10 +37,8 @@ from vmrt_tesseract_utilities.pii_patterns import (ADDRESS_PATTERNS,
 from vmrt_tesseract_utilities.processing_status import (STATUS_FAILED,
                                                         StatusColumns,
                                                         mark_started,
-                                                        mark_success)
-from vmrt_tesseract_utilities.processing_status import \
-    record_failure as record_status_failure
-from vmrt_tesseract_utilities.processing_status import was_cut_short_twice
+                                                        mark_success,
+                                                        was_cut_short_twice)
 from vmrt_tesseract_utilities.scrubbing_utils import (split_text,
                                                       write_scrubbed_txt)
 
@@ -648,7 +647,7 @@ def record_failure(session, output_log: TranscriptionOutput, input_filepath: str
     failures : list
         The run's (input file, error) failures, added to.
     """
-    record_status_failure(session, output_log, SCRUB_STATUS_COLUMNS, input_filepath, 'scrub', error, failures)
+    processing_status.record_failure(session, output_log, SCRUB_STATUS_COLUMNS, input_filepath, 'scrub', error, failures)
 
 
 def process_files(args: argparse.Namespace, process_filepath_data: list, analyzer: AnalyzerEngine,

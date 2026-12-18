@@ -232,20 +232,24 @@ def run_tesseract(args: argparse.Namespace) -> tuple[int, list[tuple[str, str]]]
             except Exception as e:
                 _record_failure(session, db_input, f'{type(e).__name__}: {e}', failures)
                 continue
-            mark_success(db_input, OCR_STATUS_COLUMNS)
-            for ocr_result, output_path in zip(output, output_paths):
-                # Each page or block gets its own row; an existing empty row is filled by the first one.
-                if db_output is None:
-                    db_output = TranscriptionOutput()
-                db_output.ocr_output_file = output_path
-                db_output.ocr_confidence = ocr_result['confidence']
-                db_output.text_source = ocr_result['source']
-                db_output.transcription_input = db_input
-                db_output_logs.append(db_output)
-                db_output = None
-            session.add_all(db_output_logs)
-            # Commit per file, so a crash part way through a chunk only loses the file in progress.
-            session.commit()
+            try:
+                mark_success(db_input, OCR_STATUS_COLUMNS)
+                for ocr_result, output_path in zip(output, output_paths):
+                    # Each page or block gets its own row; an existing empty row is filled by the first one.
+                    if db_output is None:
+                        db_output = TranscriptionOutput()
+                    db_output.ocr_output_file = output_path
+                    db_output.ocr_confidence = ocr_result['confidence']
+                    db_output.text_source = ocr_result['source']
+                    db_output.transcription_input = db_input
+                    db_output_logs.append(db_output)
+                    db_output = None
+                session.add_all(db_output_logs)
+                # Commit per file, so a crash part way through a chunk only loses the file in progress.
+                session.commit()
+            except Exception as e:
+                # A database error saving the result fails this file only, like the scrubber, rather than the run.
+                _record_failure(session, db_input, f'{type(e).__name__}: {e}', failures)
     log_run_summary('Transcribed', count, failures)
     return count, failures
 
