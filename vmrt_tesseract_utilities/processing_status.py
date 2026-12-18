@@ -142,9 +142,10 @@ def record_failure(session, row, columns: StatusColumns, name: str, verb: str, e
     """
     Logs that a file failed, adds it to the run's failures, and saves it as FAILED with its error.
 
-    Anything not yet committed for the file is discarded first. The error is listed in full but saved cut to
-    MAX_ERROR_LENGTH, so a very long one still fits its column. If the failure can't be saved, that's logged and
-    the run carries on: the file is left as it was saved when it was started, so a later run tries it again.
+    The session is rolled back first, which discards everything not yet committed in it, not only this file's
+    changes. The error is listed in full but saved cut to MAX_ERROR_LENGTH, so a very long one still fits its
+    column. If the failure can't be saved, that's logged and the run carries on: the file is left as it was saved
+    when it was started, so a later run tries it again.
 
     Parameters
     ----------
