@@ -4,12 +4,14 @@ import sys
 
 import pytest
 from sqlalchemy import create_engine
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from scripts import transcribe_pdfs
 from vmrt_tesseract_utilities.cli import EXIT_TOO_MANY_FAILURES
 from vmrt_tesseract_utilities.database import (Base, TranscriptionInput,
                                                TranscriptionOutput)
+from vmrt_tesseract_utilities.processing_status import MAX_ERROR_LENGTH
 from vmrt_tesseract_utilities.tesseract_operations import (NoTextFoundError,
                                                            OcrSetupError)
 
@@ -145,6 +147,85 @@ def test_write_error_is_recorded_as_a_failure(monkeypatch, tmp_path, caplog, eng
     assert {status for status, _ in statuses.values()} == {'failed'}
     assert all(error.startswith('PermissionError: Permission denied') for _, error in statuses.values())
     assert 'Transcribed 0 of 3 files.' in caplog.text
+
+
+def test_long_error_is_cut_short_when_saved(monkeypatch, tmp_path, caplog, engine):
+    """
+    Test that an OCR error too long for the database column is saved cut short, and listed in full (#76).
+
+    Asserts:
+        The run's failures hold the whole error, and ocr_error holds its start followed by '... (cut short)'.
+    """
+    def long_error(self, input_path):
+        raise ValueError('x' * 100_000)
+
+    monkeypatch.setattr(transcribe_pdfs.TesseractOperationDoc, 'process_row', long_error)
+    _, failures = _run(tmp_path)
+
+    assert len(failures[0][1]) > 100_000
+    saved = _statuses(engine)['good.pdf'][1]
+    assert saved.startswith('ValueError: xxx') and saved.endswith('... (cut short)')
+    assert len(saved) == MAX_ERROR_LENGTH + len('... (cut short)')
+
+
+def test_failure_that_cant_be_saved_doesnt_stop_the_run(monkeypatch, tmp_path, caplog, engine):
+    """
+    Test that if saving a PDF's failure fails, that's logged and the other PDFs are still read (#76).
+
+    Asserts:
+        The failures are listed, the log says they couldn't be saved, the PDFs whose failures weren't saved are left
+        'started' for a later run, and the good PDF is saved as a success.
+    """
+    real_commit = Session.commit
+
+    def commit(self):
+        if any(getattr(row, 'ocr_status', None) == 'failed' for row in self.dirty):
+            raise OperationalError('UPDATE', {}, Exception('Lost connection'))
+        real_commit(self)
+
+    monkeypatch.setattr(Session, 'commit', commit)
+    monkeypatch.setattr(transcribe_pdfs.TesseractOperationDoc, 'process_row', _fake_process_row)
+    with caplog.at_level(logging.INFO, logger='import_utility'):
+        _, failures = _run(tmp_path)
+
+    assert [path for path, _ in failures] == ['blank.pdf', 'broken.pdf']
+    assert 'Could not save the failure of blank.pdf' in caplog.text
+    statuses = _statuses(engine)
+    assert statuses['blank.pdf'] == ('started', None)
+    assert statuses['broken.pdf'] == ('started', None)
+    assert statuses['good.pdf'] == ('success', None)
+
+
+def test_success_that_cant_be_saved_is_a_failure(monkeypatch, tmp_path, caplog, engine):
+    """
+    Test that a database error saving a PDF's success fails that PDF only, and the other PDFs are still read (#76).
+
+    Asserts:
+        The PDF whose success couldn't be saved is listed and saved as failed with the database error, and gets no
+        output row; the other PDFs are saved as successes.
+    """
+    real_commit = Session.commit
+
+    def commit(self):
+        if any(getattr(row, 'input_file', None) == 'good.pdf' and row.ocr_status == 'success' for row in self.dirty):
+            raise OperationalError('UPDATE', {}, Exception('Lost connection'))
+        real_commit(self)
+
+    monkeypatch.setattr(Session, 'commit', commit)
+    monkeypatch.setattr(transcribe_pdfs.TesseractOperationDoc, 'process_row',
+                        lambda self, path: [{'content': 'text', 'confidence': 90, 'page': 1, 'block': 1, 'source': 'ocr'}])
+    with caplog.at_level(logging.INFO, logger='import_utility'):
+        _, failures = _run(tmp_path)
+
+    assert [path for path, _ in failures] == ['good.pdf']
+    statuses = _statuses(engine)
+    assert statuses['good.pdf'][0] == 'failed'
+    assert statuses['good.pdf'][1].startswith('OperationalError: ')
+    assert statuses['blank.pdf'] == ('success', None)
+    assert statuses['broken.pdf'] == ('success', None)
+    with Session(engine) as session:
+        outputs = session.query(TranscriptionOutput).all()
+        assert sorted(o.transcription_input.input_file for o in outputs) == ['blank.pdf', 'broken.pdf']
 
 
 def test_failed_files_are_only_retried_when_asked(monkeypatch, tmp_path, engine):
