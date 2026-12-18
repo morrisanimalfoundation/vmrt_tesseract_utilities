@@ -33,6 +33,13 @@ from vmrt_tesseract_utilities.pii_patterns import (ADDRESS_PATTERNS,
                                                    address_around,
                                                    is_date_part, is_initials,
                                                    is_name_like_month)
+from vmrt_tesseract_utilities.processing_status import (STATUS_FAILED,
+                                                        StatusColumns,
+                                                        mark_started,
+                                                        mark_success)
+from vmrt_tesseract_utilities.processing_status import \
+    record_failure as record_status_failure
+from vmrt_tesseract_utilities.processing_status import was_cut_short_twice
 from vmrt_tesseract_utilities.scrubbing_utils import (split_text,
                                                       write_scrubbed_txt)
 
@@ -50,22 +57,14 @@ KEEP_TYPES = frozenset(['DATE_TIME'])
 # it, so the whole address is replaced as one, rather than, say, its city as a location and its ZIP code as an ID.
 ADDRESS = 'ADDRESS'
 
-# The values of TranscriptionOutput.pii_scrubber_status. A file is STARTED while it's being scrubbed, RETRYING while
-# it's being scrubbed again after a run was cut short on it, and SUCCESS or FAILED once it's done. NULL means it
-# hasn't been tried.
-STATUS_STARTED = 'started'
-STATUS_RETRYING = 'retrying'
-STATUS_SUCCESS = 'success'
-STATUS_FAILED = 'failed'
+# Where the scrubber saves each file's status (see vmrt_tesseract_utilities.processing_status) and error.
+SCRUB_STATUS_COLUMNS = StatusColumns(status='pii_scrubber_status', error='pii_scrubber_error')
 
 # The error saved for a file whose scrubbing was cut short twice, so a file that always gets its run killed (usually
 # for running out of memory) is skipped like any other failure instead of stopping every later run.
 INTERRUPTED_TWICE_ERROR = ('ScrubInterrupted: scrubbing this file was cut short twice before it could finish: its '
                            'process was killed, most likely for running out of memory, or the run was stopped. Try '
                            'it again with --retry-failed.')
-
-# The most characters of an error that are saved, well within a MySQL TEXT column's 65,535 bytes.
-MAX_ERROR_LENGTH = 10_000
 
 # The most characters the analyzer is given at once. Longer texts are analyzed in pieces of up to this length.
 # spaCy refuses texts over 1,000,000 characters, and needs about 1 GB of memory per 100,000, so one OCR'd study's
@@ -632,8 +631,9 @@ def record_failure(session, output_log: TranscriptionOutput, input_filepath: str
     """
     Logs that a file failed, adds it to the run's failures, and saves it as failed with its error.
 
-    If the failure can't be saved, that's logged and the run carries on: the file is left as it was saved before
-    scrubbing started, so a later run tries it again.
+    A very long error is saved cut short. If the failure can't be saved, that's logged and the run carries on: the
+    file is left as it was saved before scrubbing started, so a later run tries it again (see
+    vmrt_tesseract_utilities.processing_status.record_failure).
 
     Parameters
     ----------
@@ -648,17 +648,7 @@ def record_failure(session, output_log: TranscriptionOutput, input_filepath: str
     failures : list
         The run's (input file, error) failures, added to.
     """
-    stdout_logger.error(f'Failed to scrub {input_filepath}: {error}')
-    failures.append((input_filepath, error))
-    if len(error) > MAX_ERROR_LENGTH:
-        error = error[:MAX_ERROR_LENGTH] + '... (cut short)'
-    output_log.pii_scrubber_status = STATUS_FAILED
-    output_log.pii_scrubber_error = error
-    try:
-        session.commit()
-    except Exception as e:
-        session.rollback()
-        stdout_logger.error(f'Could not save the failure of {input_filepath}: {type(e).__name__}: {e}')
+    record_status_failure(session, output_log, SCRUB_STATUS_COLUMNS, input_filepath, 'scrub', error, failures)
 
 
 def process_files(args: argparse.Namespace, process_filepath_data: list, analyzer: AnalyzerEngine,
@@ -697,31 +687,22 @@ def process_files(args: argparse.Namespace, process_filepath_data: list, analyze
             row_id = output_log.id
             # Use the replacement file if it exists, otherwise use the OCR output.
             input_filepath = str(output_log.list_replacement_output_file or output_log.ocr_output_file)
-            if output_log.pii_scrubber_status == STATUS_RETRYING and not args.retry_failed:
+            if was_cut_short_twice(output_log, SCRUB_STATUS_COLUMNS, args.retry_failed):
                 # A killed run may have written some of the file's outputs before it stopped.
                 remove_outputs(output_paths(args, input_filepath))
                 failed_ids.add(row_id)
                 record_failure(session, output_log, input_filepath, INTERRUPTED_TWICE_ERROR, failures)
                 continue
-            if output_log.pii_scrubber_status in (STATUS_STARTED, STATUS_RETRYING):
-                stdout_logger.warning(f'{input_filepath}: an earlier run was cut short while scrubbing it, so it '
-                                      f'is tried once more.')
-                output_log.pii_scrubber_status = STATUS_RETRYING
-            else:
-                output_log.pii_scrubber_status = STATUS_STARTED
-            # An error from an earlier attempt doesn't describe this one.
-            output_log.pii_scrubber_error = None
             # Saved before scrubbing starts, so it's still there if this run is killed part way through the file.
-            session.commit()
+            mark_started(session, output_log, SCRUB_STATUS_COLUMNS, input_filepath, 'scrubbing')
             stdout_logger.info(f"Scrubbing {input_filepath}")
             try:
                 output_log.pii_scrubber_output_file, output_log.pii_scrubber_confidence_file = \
                     scrub_file(args, input_filepath, analyzer)
-                output_log.pii_scrubber_status = STATUS_SUCCESS
+                mark_success(output_log, SCRUB_STATUS_COLUMNS)
                 # Commit per file, so a crash part way through a chunk only loses the file in progress.
                 session.commit()
             except Exception as e:
-                session.rollback()
                 remove_outputs(output_paths(args, input_filepath))
                 failed_ids.add(row_id)
                 record_failure(session, output_log, input_filepath, f'{type(e).__name__}: {e}', failures)

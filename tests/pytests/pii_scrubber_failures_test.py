@@ -25,6 +25,8 @@ from presidio_analyzer import RecognizerResult  # noqa: E402
 from scripts.scrubbers import pii_scrubber  # noqa: E402
 from vmrt_tesseract_utilities import database  # noqa: E402
 from vmrt_tesseract_utilities.cli import EXIT_TOO_MANY_FAILURES  # noqa: E402
+from vmrt_tesseract_utilities.processing_status import \
+    MAX_ERROR_LENGTH  # noqa: E402
 
 
 class FakeAnalyzer:
@@ -313,7 +315,7 @@ def test_long_error_is_cut_short_when_saved(tmp_path, engine):
     assert len(failures[0][1]) > 100_000
     saved = _statuses(engine)['good.pdf'][1]
     assert saved.startswith('ValueError: xxx') and saved.endswith('... (cut short)')
-    assert len(saved) <= pii_scrubber.MAX_ERROR_LENGTH + len('... (cut short)')
+    assert len(saved) <= MAX_ERROR_LENGTH + len('... (cut short)')
 
 
 def test_failure_that_cant_be_saved_doesnt_stop_the_run(monkeypatch, tmp_path, engine, caplog):

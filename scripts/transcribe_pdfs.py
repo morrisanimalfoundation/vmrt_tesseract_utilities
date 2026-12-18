@@ -14,6 +14,12 @@ from vmrt_tesseract_utilities.database import (MissingColumnError,
                                                get_database_session)
 from vmrt_tesseract_utilities.logging import log_run_summary, stdout_logger
 from vmrt_tesseract_utilities.pdf_files import is_pdf_column
+from vmrt_tesseract_utilities.processing_status import (STATUS_FAILED,
+                                                        StatusColumns,
+                                                        mark_started,
+                                                        mark_success,
+                                                        record_failure,
+                                                        was_cut_short_twice)
 from vmrt_tesseract_utilities.tesseract_operations import (
     OcrSetupError, TesseractOperationBlock, TesseractOperationDoc,
     TesseractOperationPage, check_ocr_setup)
@@ -25,12 +31,8 @@ Pages whose PDF already holds their text (born-digital pages) take that text ins
 given; see vmrt_tesseract_utilities.text_layer. Each output row records where its text came from in text_source.
 """
 
-# The values of TranscriptionInput.ocr_status. A PDF is STARTED while it's being read, RETRYING while it's being
-# read again after a run was cut short on it, and SUCCESS or FAILED once it's done. NULL means it hasn't been tried.
-STATUS_STARTED = 'started'
-STATUS_RETRYING = 'retrying'
-STATUS_SUCCESS = 'success'
-STATUS_FAILED = 'failed'
+# Where OCR saves each PDF's status (see vmrt_tesseract_utilities.processing_status) and error.
+OCR_STATUS_COLUMNS = StatusColumns(status='ocr_status', error='ocr_error')
 
 # The error saved for a PDF whose OCR was cut short twice, so a PDF that always gets its run killed (usually for
 # running out of memory) is skipped like any other failure instead of stopping every later run.
@@ -213,19 +215,11 @@ def run_tesseract(args: argparse.Namespace) -> tuple[int, list[tuple[str, str]]]
         failures = []
         for db_input, db_output in rows:
             db_output_logs = []
-            if db_input.ocr_status == STATUS_RETRYING and not args.retry_failed:
+            if was_cut_short_twice(db_input, OCR_STATUS_COLUMNS, args.retry_failed):
                 _record_failure(session, db_input, INTERRUPTED_TWICE_ERROR, failures)
                 continue
-            if db_input.ocr_status in (STATUS_STARTED, STATUS_RETRYING):
-                stdout_logger.warning(f'Item {db_input.input_file}: an earlier run was cut short while reading it, '
-                                      f'so it is tried once more.')
-                db_input.ocr_status = STATUS_RETRYING
-            else:
-                db_input.ocr_status = STATUS_STARTED
-            # An error from an earlier attempt doesn't describe this one.
-            db_input.ocr_error = None
             # Saved before OCR starts, so it's still there if this run is killed part way through the PDF.
-            session.commit()
+            mark_started(session, db_input, OCR_STATUS_COLUMNS, f'Item {db_input.input_file}', 'reading')
             try:
                 output = op.process_row(db_input.input_file)
                 # Write every text file before touching the database, so a write error (disk full, permissions)
@@ -238,8 +232,7 @@ def run_tesseract(args: argparse.Namespace) -> tuple[int, list[tuple[str, str]]]
             except Exception as e:
                 _record_failure(session, db_input, f'{type(e).__name__}: {e}', failures)
                 continue
-            db_input.ocr_status = STATUS_SUCCESS
-            db_input.ocr_error = None
+            mark_success(db_input, OCR_STATUS_COLUMNS)
             for ocr_result, output_path in zip(output, output_paths):
                 # Each page or block gets its own row; an existing empty row is filled by the first one.
                 if db_output is None:
@@ -261,7 +254,9 @@ def _record_failure(session, db_input: TranscriptionInput, error: str, failures:
     """
     Logs that a PDF failed, adds it to the run's failures, and saves it as failed with its error.
 
-    Committed straight away, so the failure is recorded even if a later file crashes the run.
+    Committed straight away, so the failure is recorded even if a later file crashes the run. A very long error is
+    saved cut short, and a failure that can't be saved is logged without stopping the run (see
+    vmrt_tesseract_utilities.processing_status.record_failure).
 
     Parameters
     ----------
@@ -274,11 +269,7 @@ def _record_failure(session, db_input: TranscriptionInput, error: str, failures:
     failures : list
         The run's (input_file, error) failures, added to.
     """
-    stdout_logger.error(f'Failed to transcribe {db_input.input_file}: {error}')
-    failures.append((db_input.input_file, error))
-    db_input.ocr_status = STATUS_FAILED
-    db_input.ocr_error = error
-    session.commit()
+    record_failure(session, db_input, OCR_STATUS_COLUMNS, db_input.input_file, 'transcribe', error, failures)
 
 
 def parse_args() -> argparse.Namespace:
