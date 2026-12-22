@@ -218,7 +218,7 @@ tqdm==4.67.1
     #   huggingface-hub
     #   spacy
     #   transformers
-transformers==5.15.1
+transformers==5.25.0
     # via
     #   -r requirements.in
     #   presidio-analyzer
