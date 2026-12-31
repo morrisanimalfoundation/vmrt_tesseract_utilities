@@ -161,8 +161,10 @@ def test_a_run_with_multiprocessing_replaces_every_file(db_url, tmp_path, monkey
 
     assert replace_strings.run_pass(args, ['Maxwell', 'Max']) == 0
 
-    # One pool for all three chunks.
+    # One pool for all three chunks, shut down at the end of the run.
     assert len(pools) == 1
+    with pytest.raises(RuntimeError, match='after shutdown'):
+        pools[0].submit(os.getpid)
 
     assert _replaced(tmp_path) == {name: f'{name} saw <NAME> and <NAME> today.' for name in 'abcde'}
     assert _statuses(db_url) == ['success'] * 5
