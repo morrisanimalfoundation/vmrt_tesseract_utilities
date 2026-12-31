@@ -209,10 +209,10 @@ def test_a_worker_not_started_by_make_executor_says_so():
 
 def _worker_replacer_report(_):
     """
-    Runs in a worker: the worker's process id, and the targets and replacement of the replacer it holds.
+    Runs in a worker: how the worker was started, and the targets and replacement of the replacer it holds.
     """
     replacer = replace_strings._worker_replacer
-    return os.getpid(), replacer.target_strings, replacer.replacement_string
+    return type(multiprocessing.current_process()), replacer.target_strings, replacer.replacement_string
 
 
 @pytest.mark.parametrize('start_method', START_METHODS)
@@ -222,11 +222,13 @@ def test_make_executor_gives_each_worker_the_run_s_replacer(tmp_path, start_meth
     however the workers are started.
     """
     args = Namespace(max_workers=2, replacement_string='<NAME>')
-    executor = replace_strings.make_executor(args, ['Maxwell', '', 'Max'], multiprocessing.get_context(start_method))
+    context = multiprocessing.get_context(start_method)
+    executor = replace_strings.make_executor(args, ['Maxwell', '', 'Max'], context)
     with executor:
         reports = list(executor.map(_worker_replacer_report, range(4)))
 
-    assert {(tuple(targets), replacement) for _, targets, replacement in reports} == {(('Maxwell', 'Max'), '<NAME>')}
+    assert {(process, tuple(targets), replacement) for process, targets, replacement in reports} == {
+        (context.Process, ('Maxwell', 'Max'), '<NAME>')}
 
 
 def _counting_init_worker(db_url: str, record: str, target_strings, replacement_string):
