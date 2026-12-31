@@ -8,6 +8,32 @@ Provides string replacement functionality.
 """
 
 
+def effective_targets(target_strings: List[str]) -> List[str]:
+    """
+    Gets the targets a StringReplacer replaces: the given ones, in order, without the blank ones.
+
+    Blank entries are dropped: an empty pattern matches at every position in the text, so a blank target would
+    insert the replacement between every character instead of doing nothing. This doesn't build any patterns, so
+    it's quick even for a long target list.
+
+    Parameters
+    ----------
+    target_strings : list of str
+        The strings to be replaced.
+
+    Returns
+    -------
+    list of str
+        The targets that are replaced.
+
+    Examples
+    --------
+    >>> effective_targets(["Max", "", "  ", "Maxwell"])
+    ['Max', 'Maxwell']
+    """
+    return [target for target in target_strings if target and target.strip()]
+
+
 class StringReplacer:
     """
     Replaces target strings within a text blob with a specified replacement string.
@@ -43,10 +69,8 @@ class StringReplacer:
         replacement_string : str
             The string to replace the target strings with.
         """
-        # Blank entries are dropped: an empty pattern matches at every position in
-        # the text, so a blank target would insert the replacement between every
-        # character instead of doing nothing.
-        self.target_strings = [target for target in target_strings if target and target.strip()]
+        # Blank entries are dropped (see effective_targets).
+        self.target_strings = effective_targets(target_strings)
         self.replacement_string = replacement_string
         self._patterns = [self._build_pattern(target) for target in self.target_strings]
 

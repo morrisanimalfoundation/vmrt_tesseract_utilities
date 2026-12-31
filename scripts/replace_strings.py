@@ -12,7 +12,7 @@ import sys
 import tempfile
 import traceback
 from concurrent.futures import ProcessPoolExecutor
-from typing import Iterable, List, Optional
+from typing import List, Optional
 
 from sqlalchemy import and_, or_
 from sqlalchemy.pool import NullPool
@@ -28,7 +28,8 @@ from vmrt_tesseract_utilities.database import (MissingColumnError,
                                                check_text_source_column,
                                                get_database_session)
 from vmrt_tesseract_utilities.logging import stdout_logger
-from vmrt_tesseract_utilities.string_replacer import StringReplacer
+from vmrt_tesseract_utilities.string_replacer import (StringReplacer,
+                                                      effective_targets)
 
 # Increment this when the replacement matching behavior changes
 REPLACEMENT_ALGORITHM_VERSION = "1"
@@ -36,9 +37,8 @@ REPLACEMENT_ALGORITHM_VERSION = "1"
 # How many failed or missing files to list in the log; the rest are counted.
 MAX_LISTED = 20
 
-# The StringReplacer built in this process, with the inputs it was built from. Building one compiles a pattern for
-# every target, so get_replacer builds it once and reuses it instead of rebuilding it for every file.
-_replacer_cache: Optional[tuple] = None
+# Set only in worker processes, by init_worker when the worker starts, and used for every file the worker processes.
+_worker_replacer: Optional[StringReplacer] = None
 
 
 def read_target_strings(data_file: str, key_column: str) -> List[str]:
@@ -88,39 +88,61 @@ def read_target_strings(data_file: str, key_column: str) -> List[str]:
         raise
 
 
-def get_replacer(strings_to_replace: Iterable[str], replacement_string: str) -> StringReplacer:
+def init_worker(target_strings: List[str], replacement_string: str) -> None:
     """
-    Gets the StringReplacer for these targets and replacement, building it only the first time in this process.
+    Builds the StringReplacer a worker process uses for every file it's given. Run once in each worker, when the
+    pool starts it.
 
     Building a replacer compiles a pattern for every target, which can take longer than replacing the targets in a
-    small file, so it's reused for every file after the first instead of being rebuilt for each one. Each worker
-    process builds its own, unless the parent built it first and the workers inherited it when they were forked.
-
-    The inputs are compared by value, so a call with different targets or a different replacement gets a new
-    replacer.
+    small file, so each worker builds one when it starts instead of one per file. The targets are sent to each worker
+    once here, not with every file. The pool lasts the whole run, so this happens once per worker per run, however
+    the workers are started (fork, spawn or forkserver).
 
     Parameters
     ----------
-    strings_to_replace : iterable of str
+    target_strings : list of str
         The strings to search for.
     replacement_string : str
         The string to replace them with.
 
+    Raises
+    ------
+    Exception
+        Whatever stopped the replacer being built, after logging it. The pool is then broken, and the run stops.
+    """
+    global _worker_replacer
+    try:
+        _worker_replacer = StringReplacer(target_strings, replacement_string)
+    except Exception as e:
+        # Logged here, because the run's own error only says that a worker stopped, not why. The traceback isn't
+        # included: the pool prints it after this, under "Exception in initializer".
+        stdout_logger.error(f"A worker couldn't build the string replacer, so the run stops: {type(e).__name__}: {e}")
+        raise
+
+
+def make_executor(args: argparse.Namespace, target_strings: List[str], mp_context=None) -> ProcessPoolExecutor:
+    """
+    Creates the run's pool of worker processes, each of which builds the replacer once when it starts.
+
+    Parameters
+    ----------
+    args : argparse.Namespace
+        The parsed args.
+    target_strings : list of str
+        The strings to search for.
+    mp_context : multiprocessing context, optional
+        How to start the workers. The platform's default if not given.
+
     Returns
     -------
-    StringReplacer
-        The replacer for these inputs.
+    ProcessPoolExecutor
+        The pool, for the caller to shut down.
     """
-    global _replacer_cache
-    # Read once into a tuple, so the key and the replacer agree even if the targets are a one-shot iterable.
-    targets = tuple(strings_to_replace)
-    key = (targets, replacement_string)
-    if _replacer_cache is None or _replacer_cache[0] != key:
-        _replacer_cache = (key, StringReplacer(list(targets), replacement_string))
-    return _replacer_cache[1]
+    return ProcessPoolExecutor(max_workers=args.max_workers, mp_context=mp_context, initializer=init_worker,
+                               initargs=(target_strings, args.replacement_string))
 
 
-def process_file(output_log, strings_to_replace: List[str], parsed_args: argparse.Namespace) -> Optional[object]:
+def process_file(output_log, replacer: StringReplacer, parsed_args: argparse.Namespace) -> Optional[object]:
     """
     Processes a single file, replacing text and writing outputs.
 
@@ -128,8 +150,8 @@ def process_file(output_log, strings_to_replace: List[str], parsed_args: argpars
     ----------
     output_log : TranscriptionOutput
         An object containing file data.
-    strings_to_replace : list
-        The list of strings to search for.
+    replacer : StringReplacer
+        The replacer to apply.
     parsed_args : argparse.Namespace
         The parsed args.
 
@@ -157,7 +179,6 @@ def process_file(output_log, strings_to_replace: List[str], parsed_args: argpars
     with open(str(input_file), "r") as f:
         orig_text = f.read()
 
-    replacer = get_replacer(strings_to_replace, parsed_args.replacement_string)
     scrubbed_text = replacer.replace(orig_text)
 
     _write_atomically(output_file, scrubbed_text)
@@ -222,40 +243,76 @@ def _new_file_mode(output_file: str) -> int:
     return 0o666 & ~umask
 
 
-def scrub_and_write_files(process_filepath_data: List[object], strings_to_replace: List[str], parsed_args: argparse.Namespace, use_multiprocessing: bool = True) -> List[tuple]:
+def scrub_and_write_files(process_filepath_data: List[object], parsed_args: argparse.Namespace,
+                          executor: Optional[ProcessPoolExecutor] = None,
+                          replacer: Optional[StringReplacer] = None) -> List[tuple]:
     """
-    Processes a list of files, replacing text and writing outputs in parallel.
+    Processes a list of files, replacing text and writing outputs, in the executor's workers or in this process.
 
     Parameters
     ----------
     process_filepath_data : list
         A list of file data objects.
-    strings_to_replace : list
-        The list of strings to search for.
     parsed_args : argparse.Namespace
         The parsed args.
-    use_multiprocessing : bool
-        Whether to use multiprocessing or not.
+    executor : ProcessPoolExecutor, optional
+        The pool from make_executor, whose workers each hold their own replacer. If not given, the files are
+        processed in this process with `replacer`.
+    replacer : StringReplacer, optional
+        The replacer to use when there's no executor.
 
     Returns
     -------
     list of tuple
         (output_id, input_file, error) for each file that failed.
+
+    Raises
+    ------
+    ValueError
+        If neither an executor nor a replacer is given.
     """
+    if executor is None and replacer is None:
+        raise ValueError('scrub_and_write_files needs an executor or a replacer.')
     batch_size = parsed_args.chunk_size
     failures = []
     for i in range(0, len(process_filepath_data), batch_size):
         batch = process_filepath_data[i:i + batch_size]
-        if use_multiprocessing:
-            with ProcessPoolExecutor(max_workers=parsed_args.max_workers) as executor:
-                results = list(executor.map(process_file_wrapper, batch, [strings_to_replace] * len(batch), [parsed_args] * len(batch)))
+        if executor is not None:
+            # Each task carries only its file and the args; the workers already hold the replacer.
+            results = list(executor.map(process_file_in_worker, batch, [parsed_args] * len(batch)))
         else:
-            results = [process_file_wrapper(output_log, strings_to_replace, parsed_args) for output_log in batch]
+            results = [process_file_wrapper(output_log, replacer, parsed_args) for output_log in batch]
         failures.extend(result for result in results if result is not None)
     return failures
 
 
-def process_file_wrapper(output_log: object, strings_to_replace: List[str], parsed_args: argparse.Namespace) -> Optional[tuple]:
+def process_file_in_worker(output_log: object, parsed_args: argparse.Namespace) -> Optional[tuple]:
+    """
+    Runs in a worker process: processes one transcription output with the replacer init_worker built.
+
+    Parameters
+    ----------
+    output_log : TranscriptionOutput
+        An object containing file data.
+    parsed_args : argparse.Namespace
+        The parsed args.
+
+    Returns
+    -------
+    tuple or None
+        (output_id, input_file, error) if the file failed, otherwise None.
+
+    Raises
+    ------
+    RuntimeError
+        If the worker wasn't started by make_executor, so has no replacer.
+    """
+    if _worker_replacer is None:
+        raise RuntimeError('This worker has no replacer: start the pool with make_executor.')
+    return process_file_wrapper(output_log, _worker_replacer, parsed_args)
+
+
+def process_file_wrapper(output_log: object, replacer: StringReplacer, parsed_args: argparse.Namespace) -> Optional[tuple]:
     """
     Processes one transcription output and records the result, success or failure, in its own transaction.
 
@@ -263,8 +320,8 @@ def process_file_wrapper(output_log: object, strings_to_replace: List[str], pars
     ----------
     output_log : TranscriptionOutput
         An object containing file data.
-    strings_to_replace : list
-        The list of strings to search for.
+    replacer : StringReplacer
+        The replacer to apply.
     parsed_args : argparse.Namespace
         The parsed args.
 
@@ -281,7 +338,7 @@ def process_file_wrapper(output_log: object, strings_to_replace: List[str], pars
         output_id = output_log.id
         input_file = output_log.list_replacement_output_file or output_log.ocr_output_file
         try:
-            process_file(output_log, strings_to_replace, parsed_args)
+            process_file(output_log, replacer, parsed_args)
             error = None
         except Exception as e:
             error = f'{type(e).__name__}: {e}'
@@ -436,21 +493,20 @@ def make_pass_hash(
     tuple
         A tuple containing the SHA-256 pass hash and the effective ordered targets.
     """
-    # Built through get_replacer so the files can reuse it: forked workers inherit it, and a run without
-    # multiprocessing uses it as it is. The list is a copy, so changing the returned one can't change that replacer.
-    effective_targets = list(get_replacer(target_strings, replacement_string).target_strings)
+    # The same rule the replacer applies, without compiling a pattern for every target.
+    targets = effective_targets(target_strings)
 
     payload = json.dumps(
         {
             "version": REPLACEMENT_ALGORITHM_VERSION,
-            "targets": effective_targets,
+            "targets": targets,
             "replacement_string": replacement_string,
         },
         ensure_ascii=False,
         separators=(",", ":"),
     ).encode("utf-8")
 
-    return hashlib.sha256(payload).hexdigest(), effective_targets
+    return hashlib.sha256(payload).hexdigest(), targets
 
 
 def get_or_create_pass(args, pass_hash: str, target_count: int) -> int:
@@ -524,6 +580,10 @@ def run_pass(args: argparse.Namespace, target_strings: List[str]) -> int:
     unattended job keeps making progress and still shows that the pass isn't finished. Once no files are left to
     process, the run also checks that every completed output still has its file, and reports any that don't.
 
+    One pool of workers lasts the whole run, every chunk included, and each worker builds the replacer once when it
+    starts. With --no-multiprocessing, one replacer is built here and used for every file. If a worker can't build
+    the replacer, the pool breaks and the run stops with an error: every file would fail the same way.
+
     Parameters
     ----------
     args : argparse.Namespace
@@ -538,14 +598,25 @@ def run_pass(args: argparse.Namespace, target_strings: List[str]) -> int:
     """
     processed = 0
     failures = []
-    while True:
-        files = get_files_to_process(args, frozenset(output_id for output_id, _, _ in failures))
-        if not files:
-            break
-        processed += len(files)
-        failures.extend(scrub_and_write_files(files, target_strings, args, not args.no_multiprocessing))
-        if not args.until_done:
-            break
+    executor = None
+    replacer = None
+    if args.no_multiprocessing:
+        replacer = StringReplacer(target_strings, args.replacement_string)
+    else:
+        # The workers only start when the first file is sent, so a run with nothing to do starts none.
+        executor = make_executor(args, target_strings)
+    try:
+        while True:
+            files = get_files_to_process(args, frozenset(output_id for output_id, _, _ in failures))
+            if not files:
+                break
+            processed += len(files)
+            failures.extend(scrub_and_write_files(files, args, executor, replacer))
+            if not args.until_done:
+                break
+    finally:
+        if executor is not None:
+            executor.shutdown()
     # Checking every completed output is only worth it when nothing is left to do, which is when a missing file
     # would otherwise make the pass look finished. A full chunk means more files may be waiting.
     nothing_left = not files or len(files) < args.chunk_size
@@ -639,8 +710,8 @@ if __name__ == "__main__":
         sys.exit(1)
     try:
         target_strings = read_target_strings(args.data_file, args.key_column)
-        pass_hash, effective_targets = make_pass_hash(target_strings, args.replacement_string)
-        args.replacement_pass_id = get_or_create_pass(args, pass_hash, len(effective_targets))
+        pass_hash, targets = make_pass_hash(target_strings, args.replacement_string)
+        args.replacement_pass_id = get_or_create_pass(args, pass_hash, len(targets))
         exit_code = run_pass(args, target_strings)
     except Exception as e:
         stdout_logger.error(f"Error in main execution: {e}\n{traceback.format_exc()}")

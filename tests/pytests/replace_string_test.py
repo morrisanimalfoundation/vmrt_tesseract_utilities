@@ -10,6 +10,7 @@ from scripts.replace_strings import (get_files_to_process, get_or_create_pass,
                                      scrub_and_write_files)
 from vmrt_tesseract_utilities.database import (Base, TranscriptionInput,
                                                TranscriptionOutput)
+from vmrt_tesseract_utilities.string_replacer import StringReplacer
 
 """
 Tests for the `replace_strings` script.
@@ -69,13 +70,11 @@ def test_process_file(tmp_path):
     output_log = MagicMock()
     output_log.ocr_output_file = str(input_file)
     output_log.list_replacement_output_file = None
-    strings_to_replace = ["old_string"]
     parsed_args = MagicMock()
-    parsed_args.replacement_string = "new_string"
     parsed_args.output_dir = str(tmp_path)
     parsed_args.document_type = "document"
 
-    result = process_file(output_log, strings_to_replace, parsed_args)
+    result = process_file(output_log, StringReplacer(["old_string"], "new_string"), parsed_args)
 
     output_file = tmp_path / "list_replacement_output_file" / "document" / "test.txt"
     assert result.list_replacement_output_file == str(output_file)
@@ -159,7 +158,7 @@ def test_replacement_pass_skips_same_pass_and_processes_different_pass(tmp_path,
     first_batch = get_files_to_process(args)
     assert len(first_batch) == 1
 
-    scrub_and_write_files(first_batch, first_targets, args, use_multiprocessing=False)
+    scrub_and_write_files(first_batch, args, replacer=StringReplacer(first_targets, args.replacement_string))
 
     replacement_file = tmp_path / "list_replacement_output_file" / "document" / "ocr.txt"
     first_result = replacement_file.read_text()
@@ -169,7 +168,7 @@ def test_replacement_pass_skips_same_pass_and_processes_different_pass(tmp_path,
     same_pass_batch = get_files_to_process(args)
     assert same_pass_batch == []
 
-    scrub_and_write_files(same_pass_batch, first_targets, args, use_multiprocessing=False)
+    scrub_and_write_files(same_pass_batch, args, replacer=StringReplacer(first_targets, args.replacement_string))
     assert replacement_file.read_text() == first_result
 
     second_hash, second_targets = make_pass_hash(
@@ -181,6 +180,6 @@ def test_replacement_pass_skips_same_pass_and_processes_different_pass(tmp_path,
     second_batch = get_files_to_process(args)
     assert len(second_batch) == 1
 
-    scrub_and_write_files(second_batch, second_targets, args, use_multiprocessing=False)
+    scrub_and_write_files(second_batch, args, replacer=StringReplacer(second_targets, args.replacement_string))
 
     assert replacement_file.read_text() == "<NAME> <NAME>"
